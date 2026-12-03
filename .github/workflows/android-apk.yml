@@ -1,0 +1,95 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check bundled Gradle wrapper
+        run: echo '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Build and verify APK
+        env:
+          EVENLY_VERSION_CODE: ${{ github.run_number }}
+          EVENLY_KEYSTORE_B64: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_B64 || '' }}
+          EVENLY_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_PASSWORD || '' }}
+          EVENLY_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEY_ALIAS || '' }}
+          EVENLY_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEY_PASSWORD || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EVENLY_VERSION_NAME="0.1.0-preview.${GITHUB_RUN_NUMBER}"
+          mkdir -p output
+          if [[ -n "$EVENLY_KEYSTORE_B64" ]]; then
+            : "${EVENLY_KEYSTORE_PASSWORD:?Missing signing password}" "${EVENLY_KEY_ALIAS:?Missing signing alias}" "${EVENLY_KEY_PASSWORD:?Missing key password}"
+            umask 077
+            export EVENLY_KEYSTORE_PATH="$RUNNER_TEMP/evenly-distribution.jks"
+            trap 'rm -f "$EVENLY_KEYSTORE_PATH"' EXIT
+            printf '%s' "$EVENLY_KEYSTORE_B64" | base64 --decode > "$EVENLY_KEYSTORE_PATH"
+            ./gradlew --no-daemon :app:assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk output/evenly-android.apk
+            printf 'Private distribution key\n' > output/signing.txt
+          else
+            ./gradlew --no-daemon :app:assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk output/evenly-android.apk
+            printf 'Preview key. An APK from a later run may require uninstalling this preview first.\n' > output/signing.txt
+          fi
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify output/evenly-android.apk
+          (cd output && sha256sum evenly-android.apk > evenly-android.apk.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evenly-android-apk
+          path: output/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: evenly-android-apk
+          path: output
+      - name: Publish Android preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="android-preview-${GITHUB_RUN_NUMBER}"
+          {
+            printf 'Native Android preview for Android 8.0 and newer. Sign in with your existing Evenly account.\n\n'
+            cat output/signing.txt
+          } > release-notes.md
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $tag already exists; keeping the published APK and signature."
+          else
+            gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title "Evenly Android Preview ${GITHUB_RUN_NUMBER}" --notes-file release-notes.md output/evenly-android.apk output/evenly-android.apk.sha256
+          fi
