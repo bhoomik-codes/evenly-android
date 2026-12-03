@@ -220,7 +220,12 @@ class MainActivity : Activity() {
                     onFailure = { error ->
                         val message = error.message?.take(240)?.ifBlank { null } ?: "Something went wrong. Check your connection and try again."
                         if (!api.hasSession() && snapshotOwner != null) {
-                            resetPrivateState(); render(); notify("Your session ended. Sign in again.", true)
+                            currentDialog?.dismiss(); resetPrivateState(); render(); notify("Your session ended. Sign in again.", true)
+                        } else if (quiet && activeGroup != null && error is EvenlyApi.ApiException && (error.code=="42501" || error.status==404)) {
+                            val id=activeGroup
+                            val left=javaList(groups).filterNot { it.optString("id")==id }
+                            groups=JSONArray(left);activeGroup=null;group=null;activityItems=null;groupTab="Expenses"
+                            render();notify("This group is no longer available.",true)
                         } else if (failed != null) failed(message)
                         else if (!quiet || !offlineWarningShown) {
                             offlineWarningShown = true
@@ -302,7 +307,7 @@ class MainActivity : Activity() {
         return edit
     }
     private fun option(parent: LinearLayout, name: String, choices: List<String>, selected: Int = 0): Spinner {
-        val title = label(name, 13f, ink, true)
+        val title = label("$name ▾", 13f, ink, true)
         val picker = Spinner(this).apply {
             id = View.generateViewId(); prompt = name
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices)
@@ -648,7 +653,7 @@ class MainActivity : Activity() {
             val amountMinor=runCatching{LedgerMath.parseMinor(amount.text.toString(),currency)}.getOrNull()
             val dayText=runCatching{LocalDate.parse(day.text.toString().trim()).toString()}.getOrNull()
             if(typedTitle.isBlank()){title.error="Enter an expense name.";return@showForm}
-            if(amountMinor==null){amount.error="Enter a positive, exact amount in $currency without commas.";return@showForm}
+            if(amountMinor==null||amountMinor<=0L){amount.error="Enter a positive, exact amount in $currency without commas.";return@showForm}
             if(dayText==null){day.error="Use the format YYYY-MM-DD.";return@showForm}
             val participants=members.filterIndexed{i,_->people[i].isChecked}.map{it.optString("id")}
             if(participants.isEmpty()){formError(error,"Select at least one member to split with.");return@showForm}
