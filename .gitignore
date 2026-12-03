@@ -6,3 +6,5 @@ local.properties
 *.jks
 *.keystore
 !gradle/wrapper/gradle-wrapper.jar
+*.p12
+actions-secret.json

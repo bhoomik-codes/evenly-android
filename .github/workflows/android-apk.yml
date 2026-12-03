@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      channel: ${{ steps.apk.outputs.channel }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -49,37 +51,61 @@ jobs:
       - name: Run JVM tests
         run: ./gradlew --no-daemon :app:testDebugUnitTest
       - name: Build and verify APK
+        id: apk
         env:
+          EVENLY_SIGNING_BUNDLE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.EVENLY_SIGNING_BUNDLE || '' }}
+          EVENLY_EXPECTED_SIGNER: ${{ vars.EVENLY_EXPECTED_SIGNER }}
           EVENLY_VERSION_CODE: ${{ github.run_number }}
-          EVENLY_KEYSTORE_B64: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_B64 || '' }}
-          EVENLY_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_PASSWORD || '' }}
-          EVENLY_KEY_ALIAS: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEY_ALIAS || '' }}
-          EVENLY_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.EVENLY_KEY_PASSWORD || '' }}
+          EVENLY_KEYSTORE_B64: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_B64 || '' }}
+          EVENLY_KEYSTORE_PASSWORD: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.EVENLY_KEYSTORE_PASSWORD || '' }}
+          EVENLY_KEY_ALIAS: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.EVENLY_KEY_ALIAS || '' }}
+          EVENLY_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.EVENLY_KEY_PASSWORD || '' }}
         shell: bash
         run: |
           set -euo pipefail
-          export EVENLY_VERSION_NAME="0.1.0-preview.${GITHUB_RUN_NUMBER}"
+          channel=debug
+          export EVENLY_VERSION_NAME="0.1.0-dev.${GITHUB_RUN_NUMBER}"
           mkdir -p output
-          if [[ -n "$EVENLY_KEYSTORE_B64" ]]; then
-            : "${EVENLY_KEYSTORE_PASSWORD:?Missing signing password}" "${EVENLY_KEY_ALIAS:?Missing signing alias}" "${EVENLY_KEY_PASSWORD:?Missing key password}"
+          if [[ -n "$EVENLY_SIGNING_BUNDLE" || -n "$EVENLY_KEYSTORE_B64" ]]; then
+            expected="${EVENLY_EXPECTED_SIGNER//:/}"
+            [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Set EVENLY_EXPECTED_SIGNER to the public certificate SHA-256.' >&2; exit 1; }
             umask 077
-            export EVENLY_KEYSTORE_PATH="$RUNNER_TEMP/evenly-distribution.jks"
-            trap 'rm -f "$EVENLY_KEYSTORE_PATH"' EXIT
-            printf '%s' "$EVENLY_KEYSTORE_B64" | base64 --decode > "$EVENLY_KEYSTORE_PATH"
+            export EVENLY_KEYSTORE_PATH="$RUNNER_TEMP/evenly-distribution.p12"
+            signing_env="$RUNNER_TEMP/evenly-signing.env"
+            trap 'rm -f "$EVENLY_KEYSTORE_PATH" "$signing_env"' EXIT
+            if [[ -n "$EVENLY_SIGNING_BUNDLE" ]]; then
+              python3 scripts/unpack-release-signing.py "$EVENLY_KEYSTORE_PATH" "$signing_env"
+              source "$signing_env"
+              rm -f "$signing_env"
+            else
+              : "${EVENLY_KEYSTORE_PASSWORD:?Missing signing password}" "${EVENLY_KEY_ALIAS:?Missing signing alias}" "${EVENLY_KEY_PASSWORD:?Missing key password}"
+              printf '%s' "$EVENLY_KEYSTORE_B64" | base64 --decode > "$EVENLY_KEYSTORE_PATH"
+            fi
+            unset EVENLY_KEYSTORE_B64 EVENLY_SIGNING_BUNDLE
+            channel=release
+            export EVENLY_VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
             ./gradlew --no-daemon :app:assembleRelease
             cp app/build/outputs/apk/release/app-release.apk output/evenly-android.apk
-            printf 'Private distribution key\n' > output/signing.txt
           else
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
+              echo 'Signing is not configured. No public release was created.' >&2; exit 1
+            fi
             ./gradlew --no-daemon :app:assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk output/evenly-android.apk
-            printf 'Preview key. An APK from a later run may require uninstalling this preview first.\n' > output/signing.txt
+            echo 'Debug test artifact only. Not a public update.' >&2
           fi
           signer="$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
           "$signer" verify --print-certs output/evenly-android.apk | tee "$RUNNER_TEMP/evenly-signing-certs.txt"
           certificate="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/evenly-signing-certs.txt")"
           [[ "$certificate" =~ ^[0-9a-fA-F]{64}$ ]]
           package="$("$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging output/evenly-android.apk | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
-          [[ "$package" = 'com.evenly.app.preview' || "$package" = 'com.evenly.app' ]]
+          if [[ "$channel" = release ]]; then
+            [[ "$package" = 'com.evenly.app' ]]
+            [[ "${certificate,,}" = "${expected,,}" ]] || { echo 'Signing certificate differs from the pinned distribution key.' >&2; exit 1; }
+          else
+            [[ "$package" = 'com.evenly.app.preview' ]]
+          fi
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
           printf 'application_id=%s\ncertificate_sha256=%s\n' "$package" "$certificate" | tee output/evenly-android-app-links.txt
           (cd output && sha256sum evenly-android.apk > evenly-android.apk.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -89,7 +115,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.channel == 'release'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -100,20 +126,20 @@ jobs:
         with:
           name: evenly-android-apk
           path: output
-      - name: Publish Android preview
+      - name: Publish signed Android release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="android-preview-${GITHUB_RUN_NUMBER}"
+          tag="android-v1.0.${GITHUB_RUN_NUMBER}"
           {
-            printf 'Native Android preview for Android 8.0 and newer. Sign in with your existing Evenly account.\n\n'
+            printf 'Evenly for Android 8.0 and newer. Sign in with your existing Evenly account. This release uses the permanent application ID and signing key.\n\n'
             printf 'Open Join / scan QR to join in the app, generate an Invite QR from an owned group, or open Group chat for messages shared with the web app.\n\n'
-            cat output/signing.txt
+            printf 'Coming from an Android Preview? Install this stable app once and sign in again. The Preview cannot be upgraded in place.\n'
           } > release-notes.md
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $tag already exists; keeping the published APK and signature."
           else
-            gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title "Evenly Android Preview ${GITHUB_RUN_NUMBER}" --notes-file release-notes.md output/evenly-android.apk output/evenly-android.apk.sha256 output/evenly-android-app-links.txt
+            gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --title "Evenly Android 1.0.${GITHUB_RUN_NUMBER}" --notes-file release-notes.md output/evenly-android.apk output/evenly-android.apk.sha256 output/evenly-android-app-links.txt
           fi

@@ -2,11 +2,11 @@
 
 A native client for [Evenly](https://evenly-expenses.onrender.com/), written in Kotlin with Java ledger calculations. Android 8.0 (API 26) and newer.
 
-## Install the preview
+## Install or update
 
-Open the repository’s **Releases** page and download `evenly-android.apk` from the newest Android preview. Open the download on Android and allow installs from that source if prompted. This APK is not on Google Play.
+Open the repository’s **Releases** page and download `evenly-android.apk` from the latest stable release once available. Open the download on Android and allow installs from that source if prompted. This APK is not on Google Play.
 
-An unsigned-by-the-maintainer preview uses the runner’s Android debug certificate. If Android refuses an update because its signature changed, uninstall the older preview before installing the new APK. Synced expenses and groups stay in Evenly; you will sign in again. The stable build uses a different app ID and may coexist with the preview.
+Old previews used temporary runner certificates and cannot be upgraded in place with a different key. Install the stable app once and sign in with the same account, then remove your old preview when ready. Synced expenses and groups stay in Evenly. The stable app uses the permanent app ID `com.evenly.app`; previously published previews used `com.evenly.app.preview`. Keep Android’s security protection enabled.
 
 ## Shared accounts and data
 
@@ -28,7 +28,19 @@ Use JDK 17, Android SDK Platform 36, and Build Tools 35.0.0:
 ./gradlew :app:assembleDebug
 ```
 
-GitHub Actions builds a signed preview on pushes to main, publishes the APK and SHA-256 checksum to Releases, and uses read-only permissions for pull-request builds. Enable signing continuity for maintained releases with repository Actions secrets `EVENLY_KEYSTORE_B64`, `EVENLY_KEYSTORE_PASSWORD`, `EVENLY_KEY_ALIAS`, and `EVENLY_KEY_PASSWORD`. Keep the original signing key safe and never put it in git.
+GitHub Actions tests Android builds but only publishes a GitHub Release when the stable distribution key is configured and the actual signature matches the pinned certificate. Releases use the same application ID and increasing Android version codes. Unsigned development builds never go to Releases.
+
+### One-time signing setup
+
+If an Evenly production signing key already exists, reuse it. Only create a new key for the **first stable release**:
+
+```sh
+bash scripts/create-release-signing.sh /private/path/evenly-key-backup
+gh secret set EVENLY_SIGNING_BUNDLE --repo bhoomik-codes/evenly-android < /private/path/evenly-key-backup/actions-secret.json
+gh variable set EVENLY_EXPECTED_SIGNER --repo bhoomik-codes/evenly-android --body "$(cat /private/path/evenly-key-backup/certificate-sha256.txt)"
+```
+
+An owner can also set the repository secret and variable in GitHub Settings → Secrets and variables → Actions. The legacy four signing secrets are still supported alongside the same expected public fingerprint variable. Keep an encrypted backup of the original private key and password. Never commit or message these secrets. After configuring signing, run **Android APK** on `main` from Actions. Verify the first stable release, then update the website APK link and certificate association.
 
 ## Android App Links
 
