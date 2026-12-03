@@ -40,7 +40,7 @@ jobs:
           unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-sdk-tools"
           mv "$RUNNER_TEMP/android-sdk-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
           sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null
+          "$sdkmanager" --sdk_root="$sdk" --licenses < <(yes) >/dev/null
           "$sdkmanager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;35.0.0'
           {
             echo "ANDROID_HOME=$sdk"
