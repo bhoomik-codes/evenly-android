@@ -2,12 +2,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <application
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:icon="@drawable/ic_evenly"
         android:label="Evenly"
         android:theme="@style/Theme.Evenly">
+        <provider
+            android:name=".InviteQrProvider"
+            android:authorities="${applicationId}.inviteqr"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <activity
+            android:name=".InviteScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

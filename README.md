@@ -10,9 +10,15 @@ An unsigned-by-the-maintainer preview uses the runner’s Android debug certific
 
 ## Shared accounts and data
 
-Sign in with the same email and password you use on the website. Android sends group and expense actions to the same protected Supabase RPCs. There is no separate Android database for groups or balances. Refresh the screen to see external changes; offline writes are not advertised in this preview. Account signup and password reset use the existing website.
+Sign in with the same email and password you use on the website. Android sends group, expense, and chat actions to the same protected Supabase RPCs. There is no separate Android database. Active screens refresh automatically while the app is open. Offline writes are not supported in this preview. Account signup and password reset use the existing website.
 
 The repository contains only the client-side publishable Supabase key, not service or admin credentials. Sessions are stored privately on the device with Android Keystore encryption.
+
+## Invite by QR and chat
+
+- On the group owner’s ledger, tap **Invite QR**. Share the existing invite as a QR image or link. The same invitation works on the website.
+- In Android, open **Join / scan QR → Scan invite QR** on your overview. Point the rear camera at an Evenly invite or paste the invite link or code. The camera decodes on-device; joining the group requires internet and your confirmation.
+- Open a group and tap **Group chat**. Messages sync with the website while the conversation is open. Use a message’s options menu to delete it; clearing a chat only clears it for you. Chat has no background push notifications or end-to-end encryption.
 
 ## Build and publish
 

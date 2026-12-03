@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var banner: TextView
     private lateinit var progress: ProgressBar
+    private var unreadByGroup: Map<String, Int> = emptyMap()
+    private var groupChat: GroupChatController? = null
     private var currentDialog: AlertDialog? = null
     private var active = false
     private var busy = false
@@ -79,7 +81,7 @@ class MainActivity : Activity() {
     private val pulse = object : Runnable {
         override fun run() {
             if (!active) return
-            if (::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = true)
+            if (groupChat == null && ::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = true)
             handler.postDelayed(this, 18_000)
         }
     }
@@ -107,26 +109,45 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         active = true
-        if (::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = hasHomeSnapshot)
+        if (groupChat != null) groupChat?.resume()
+        else if (::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = hasHomeSnapshot)
         handler.removeCallbacks(pulse)
         handler.postDelayed(pulse, 18_000)
     }
 
     override fun onPause() {
         active = false
+        groupChat?.pause()
         handler.removeCallbacks(pulse)
         super.onPause()
     }
 
     override fun onDestroy() {
+        groupChat?.destroy()
         handler.removeCallbacksAndMessages(null)
         worker.shutdownNow()
         super.onDestroy()
     }
 
+    @Deprecated("The framework callback bridges the private invite scanner.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (groupChat?.onActivityResult(requestCode, resultCode, data) == true) return
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == InviteQr.scanRequest && resultCode == RESULT_OK) {
+            val invite = InviteQr.parse(data?.getStringExtra(InviteQr.resultCode).orEmpty())
+            val paste = data?.getBooleanExtra(InviteQr.resultPaste, false) == true
+            if (api.hasSession() && (invite != null || paste)) showJoin(invite.orEmpty(), scanned = invite != null)
+        }
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (parseInvite(intent?.dataString.orEmpty()) != null && groupChat != null) {
+            groupChat?.destroy()
+            groupChat = null
+            render(keepScroll = true)
+        }
         pendingInvite = parseInvite(intent?.dataString.orEmpty())
         if (api.hasSession() && pendingInvite != null) showJoin(pendingInvite.orEmpty())
     }
@@ -134,6 +155,7 @@ class MainActivity : Activity() {
     @Deprecated("Legacy Activity callback, still supported with the system compatibility bridge")
     override fun onBackPressed() {
         when {
+            groupChat != null -> closeGroupChat()
             activeGroup != null -> showHome()
             else -> super.onBackPressed()
         }
@@ -237,7 +259,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openGroupChat(id: String, name: String) {
+        if (busy || !uuid.matches(id) || !api.hasSession() || groupChat != null) return
+        val chat = GroupChatController(this, api, id, name, ::closeGroupChat)
+        groupChat = chat
+        setContentView(chat.view)
+        chat.view.requestApplyInsets()
+        if (active) chat.resume()
+    }
+
+    private fun closeGroupChat() {
+        val chat = groupChat ?: return
+        groupChat = null
+        chat.destroy()
+        if (!api.hasSession()) resetPrivateState()
+        render(keepScroll = true)
+        if (api.hasSession()) refresh(quiet = true)
+    }
+
     private fun render(keepScroll: Boolean = false) {
+        if (groupChat != null) return
         val oldOffset = if (keepScroll && ::scroll.isInitialized) scroll.scrollY else 0
         root = column().apply { setBackgroundColor(paper) }
         if (Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener { v, insets ->
@@ -365,6 +406,7 @@ class MainActivity : Activity() {
         if(invite!=null)showJoin(invite) else refresh()
     }
     private fun resetPrivateState() {
+        unreadByGroup = emptyMap()
         activeGroup=null;group=null;groups=JSONArray();activityItems=null;hasHomeSnapshot=false;archived=false
         snapshotOwner=null;groupTab="Expenses"
     }
@@ -378,7 +420,7 @@ class MainActivity : Activity() {
     private fun renderHome() {
         val controls = row()
         weighted(controls, action("New group", 1){ showNewGroup() })
-        weighted(controls, action("Join group"){ showJoin(pendingInvite.orEmpty()) },8)
+        weighted(controls, action("Join / scan QR"){ showJoin(pendingInvite.orEmpty()) },8)
         place(body,controls,16)
         eyebrow(body,"YOUR SHARED EXPENSES",21)
         heading(body,"Overview.",40f)
@@ -430,7 +472,14 @@ class MainActivity : Activity() {
             val badge=label(type.firstOrNull()?.toString().orEmpty().ifBlank{"G"},15f,forest,true).apply { gravity=Gravity.CENTER;background=chrome(wash,11);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }
             line.addView(badge,LinearLayout.LayoutParams(dp(38),dp(38)))
             val copy=column().apply{setPadding(dp(10),0,dp(7),0)}
-            place(copy,label(titleText,16f,ink,true));place(copy,label("$type · ${item.optInt("member_count")} members",12f,muted),4)
+            val unread = unreadByGroup[id] ?: 0
+            place(copy,label(titleText,16f,ink,true))
+            place(copy,label("$type · ${item.optInt("member_count")} members",12f,muted),4)
+            if (unread > 0) {
+                val count = if (unread > 99) "99+" else unread.toString()
+                place(copy,label("$count unread",12f,forest,true),3)
+                line.contentDescription = "${line.contentDescription}, $count unread messages"
+            }
             line.addView(copy,LinearLayout.LayoutParams(0,-2,1f))
             line.addView(label(if(amount==0L) "Settled" else LedgerMath.money(abs(amount),cur),14f,if(amount<0) rust else forest,true))
             place(body,line,8)
@@ -451,18 +500,29 @@ class MainActivity : Activity() {
         if (!api.hasSession() || busy) return
         val id=activeGroup
         val wantActivity = groupTab=="Activity"
-        if (id==null) task(quiet,block={api.listGroups()},done={ incoming ->
-            val unchanged=groups.toString()==incoming.toString() && hasHomeSnapshot
+        val oldUnread = unreadByGroup
+        fun fetchUnread(): Map<String, Int> = runCatching {
+            val result = api.rpc("chat_unread", JSONObject()) as? JSONArray ?: return@runCatching oldUnread
+            javaList(result).mapNotNull { row ->
+                val groupId = row.optString("group_id")
+                val count = row.optInt("count")
+                if (uuid.matches(groupId) && count > 0) groupId to count else null
+            }.toMap()
+        }.getOrDefault(oldUnread)
+        if (id==null) task(quiet,block={api.listGroups() to fetchUnread()},done={ (incoming, unread) ->
+            val unchanged=groups.toString()==incoming.toString() && hasHomeSnapshot && unreadByGroup==unread
+            unreadByGroup=unread
             hasHomeSnapshot=true;groups=incoming;snapshotOwner=api.currentUserId()
             if(!quiet||!unchanged) render(keepScroll=quiet)
             else if(::banner.isInitialized && banner.text.startsWith("Couldn’t sync")) banner.visibility=View.GONE
         }) else task(quiet,block={
             val detail=api.group(id)
             val history=if(wantActivity) api.rpc("activity",JSONObject().put("group_id",id)) as? JSONArray else null
-            Pair(detail,history)
-        },done={ (detail,history) ->
+            Triple(detail,history,fetchUnread())
+        },done={ (detail,history,unread) ->
             if(activeGroup!=id)return@task
-            val unchanged=group?.toString()==detail.toString()&&(!wantActivity||activityItems?.toString()==history?.toString())
+            val unchanged=group?.toString()==detail.toString()&&(!wantActivity||activityItems?.toString()==history?.toString())&&unreadByGroup==unread
+            unreadByGroup=unread
             group=detail
             if(wantActivity)activityItems=history?:JSONArray()
             snapshotOwner=api.currentUserId()
@@ -490,8 +550,11 @@ class MainActivity : Activity() {
         val actions=row()
         weighted(actions,action("Add expense",1){showExpense(record)})
         weighted(actions,action("Refresh"){refresh()},8)
-        if(user==record.optString("owner"))weighted(actions,action("Invite"){showInvite(record)},8)
+        if(user==record.optString("owner"))weighted(actions,action("Invite QR"){showInvite(record)},8)
         place(body,actions,14)
+        val unread = unreadByGroup[record.optString("id")] ?: 0
+        val chatTitle = if (unread > 0) "Group chat · ${if (unread > 99) "99+" else unread.toString()} unread" else "Group chat"
+        place(body,action(chatTitle){openGroupChat(record.optString("id"),record.optString("name","Group"))},8)
         val highlight=card(forest)
         eyebrow(highlight,if(net<0) "YOU OWE" else if(net>0) "YOU ARE OWED" else "YOUR BALANCE",0,lime)
         heading(highlight,LedgerMath.money(abs(net),currency),34f,6,Color.WHITE)
@@ -593,40 +656,90 @@ class MainActivity : Activity() {
             },failed={message->submit.isEnabled=true;dialog.setCancelable(true);formError(error,message)})
         }
     }
-    private fun parseInvite(raw: String):String? {
-        val value=raw.trim()
-        val candidate=if(uuid.matches(value)) value else runCatching {
-            val uri=Uri.parse(value)
-            if(uri.scheme=="https"&&uri.host=="evenly-expenses.onrender.com"&&uri.path.orEmpty() in listOf("","/")) uri.getQueryParameter("join") else null
-        }.getOrNull()
-        return candidate?.takeIf(uuid::matches)?.lowercase()
-    }
-    private fun showJoin(initial:String){
-        lateinit var code:EditText
-        showForm("Join a group","Paste the code or link you received from the group owner.","Join",configure={form->
-            code=entryField(form,"Invite code or link",InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,initial,320)
-        }){_,error,submit,dialog->
-            val invite=parseInvite(code.text.toString())?:run{code.error="Enter an Evenly invite code or link.";return@showForm}
-            val mine=displayName();submit.isEnabled=false;dialog.setCancelable(false)
-            task(block={api.join(invite,mine)},done={id->
-                pendingInvite=null;dialog.dismiss();archived=false;openGroup(id)
-            },failed={message->submit.isEnabled=true;dialog.setCancelable(true);formError(error,message)})
+    private fun parseInvite(raw: String): String? = InviteQr.parse(raw)
+
+    private fun showJoin(initial: String, scanned: Boolean = false) {
+        lateinit var code: EditText
+        val caption = if (scanned) "This looks like an Evenly group invite. Review it below and confirm to join; scanning alone does not join the group."
+                      else "Scan a group QR with your camera, or paste the link or code the owner shared with you."
+        showForm(if (scanned) "Review group invite" else "Join a group", caption, "Join group", configure = { form ->
+            if (!scanned) place(form, action("Scan invite QR", 1) {
+                if (!busy) {
+                    currentDialog?.dismiss()
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent(this, InviteScannerActivity::class.java), InviteQr.scanRequest)
+                }
+            }, 10)
+            code = entryField(form, "Invite code or link", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, initial, 320)
+        }) { _, error, submit, dialog ->
+            val invite = parseInvite(code.text.toString()) ?: run { code.error = "Enter a valid Evenly invitation."; return@showForm }
+            val mine = displayName()
+            submit.isEnabled = false; dialog.setCancelable(false)
+            task(block = { api.join(invite, mine) }, done = { id ->
+                pendingInvite = null; dialog.dismiss(); archived = false; openGroup(id)
+            }, failed = { message -> submit.isEnabled = true; dialog.setCancelable(true); formError(error, message) })
         }
     }
-    private fun showInvite(record:JSONObject){
-        showForm("Generate invite","A new seven-day link replaces this group’s previous link on web and Android.","Generate"){_,error,submit,dialog->
-            val id=record.optString("id");submit.isEnabled=false
-            task(block={api.rpc("invite",JSONObject().put("group_id",id))?.toString()},done={code->
-                if(code==null||!uuid.matches(code)){submit.isEnabled=true;formError(error,"Evenly did not return a valid invite.");return@task}
+    private fun showInvite(record: JSONObject) {
+        showForm("Generate invite", "Share a seven-day QR and link. A new invite replaces this group’s previous invite on web and Android.", "Generate") { _, error, submit, dialog ->
+            val id = record.optString("id")
+            submit.isEnabled = false; dialog.setCancelable(false)
+            task(block = {
+                val code = InviteQr.parse(api.rpc("invite", JSONObject().put("group_id", id))?.toString().orEmpty())
+                    ?: error("Evenly did not return a valid invite.")
+                Pair(code, InviteQr.bitmap(code))
+            }, done = { (code, picture) ->
                 dialog.dismiss()
-                val link=site+"?join="+code
-                AlertDialog.Builder(this).setTitle("Seven-day group invite").setMessage(link)
-                    .setNegativeButton("Copy link"){_,_->getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Evenly invite",link));notify("Invite copied.")}
-                    .setPositiveButton("Share"){_,_->startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,link),"Share Evenly invite"))}
-                    .show()
-            },failed={message->submit.isEnabled=true;formError(error,message)})
+                inviteCard(record.optString("name", "Group"), code, picture)
+            }, failed = { message -> submit.isEnabled = true; dialog.setCancelable(true); formError(error, message) })
         }
     }
+
+    private fun inviteCard(groupName: String, code: String, picture: android.graphics.Bitmap) {
+        val link = InviteQr.link(code)
+        val contents = column().apply {
+            setPadding(dp(18), dp(6), dp(18), dp(10)); setBackgroundColor(paper)
+        }
+        eyebrow(contents, "SEVEN-DAY GROUP INVITE")
+        place(contents, label(groupName, 21f, ink, true), 5)
+        place(contents, label("Others can scan this code in Evenly Android or with their phone camera.", 14f, muted), 7)
+        val qrFrame = FrameLayout(this).apply { background = chrome(Color.WHITE, 16, edge) }
+        val qrImage = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Scannable Evenly group invitation"
+            setImageBitmap(picture)
+        }
+        val panelWidth = minOf(dp(235), (resources.displayMetrics.widthPixels - dp(100)).coerceAtLeast(dp(124)))
+        qrFrame.addView(qrImage, FrameLayout.LayoutParams(panelWidth, panelWidth, Gravity.CENTER).apply {
+            topMargin = dp(7); bottomMargin = dp(7)
+        })
+        qrFrame.minimumHeight = panelWidth + dp(14)
+        place(contents, qrFrame, 12)
+        val actions = row()
+        weighted(actions, action("Copy link") {
+            val clip = ClipData.newPlainText("Evenly invite", link)
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+            getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+            android.widget.Toast.makeText(this, "Invite link copied.", android.widget.Toast.LENGTH_SHORT).show()
+        })
+        weighted(actions, action("Share link") {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link), "Share Evenly invite"))
+        }, 8)
+        place(contents, actions, 10)
+        place(contents, action("Share QR image", 1) {
+            runCatching { InviteQr.openShareImage(this, code, picture) }.onFailure {
+                android.widget.Toast.makeText(this, "Couldn’t share the QR image. Try sharing the link.", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }, 8)
+        val content = ScrollView(this).apply { addView(contents) }
+        val dialog = AlertDialog.Builder(this).setTitle("Invite to group").setView(content).setPositiveButton("Done", null).create()
+        dialog.setOnDismissListener { if (currentDialog === dialog) currentDialog = null }
+        currentDialog = dialog
+        dialog.show()
+    }
+
     private fun showExpense(record:JSONObject) {
         val members=javaList(record.optJSONArray("members")?:JSONArray())
         if(members.isEmpty()) {notify("No members are available. Refresh this group before saving.",true);return}

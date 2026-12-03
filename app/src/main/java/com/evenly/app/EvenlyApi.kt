@@ -128,6 +128,107 @@ class EvenlyApi(context: Context) {
             ?: throw ApiException("Evenly didn't return an expense ID.", 0)
     }
 
+    fun chatMessages(groupId: String, beforeTime: String? = null, beforeId: String? = null): JSONArray =
+        rpc("chat_list", JSONObject().put("group_id", groupId)
+            .put("before_time", beforeTime ?: JSONObject.NULL).put("before_id", beforeId ?: JSONObject.NULL)) as? JSONArray
+            ?: throw ApiException("Evenly returned an unexpected chat response.", 0)
+
+    fun chatStatus(groupId: String): JSONObject =
+        rpc("chat_state", JSONObject().put("group_id", groupId)) as? JSONObject
+            ?: throw ApiException("Evenly returned an unexpected chat state.", 0)
+
+    fun chatSend(groupId: String, messageId: String, body: String, attachmentId: String? = null): String =
+        rpc("chat_send", JSONObject().put("group_id", groupId).put("message_id", messageId)
+            .put("message_body", body).put("file_id", attachmentId ?: JSONObject.NULL)
+            .put("expense_id", JSONObject.NULL)) as? String
+            ?: throw ApiException("Evenly didn’t confirm the message.", 0)
+
+    fun chatRead(groupId: String, id: String) {
+        rpc("chat_mark_read", JSONObject().put("group_id", groupId).put("message_id", id))
+    }
+
+    fun chatTyping(groupId: String, typing: Boolean) {
+        rpc("chat_typing", JSONObject().put("group_id", groupId).put("typing", typing))
+    }
+
+    fun chatDelete(groupId: String, id: String, everyone: Boolean) {
+        rpc("chat_delete", JSONObject().put("group_id", groupId).put("message_id", id).put("for_everyone", everyone))
+    }
+
+    fun chatClear(groupId: String) {
+        rpc("chat_clear", JSONObject().put("group_id", groupId))
+    }
+
+    fun chatAttachmentUpload(groupId: String, id: String, name: String, mime: String, bytes: ByteArray) {
+        require(bytes.size in 1..CHAT_FILE_LIMIT && mime in CHAT_FILE_TYPES) { "Choose a supported file up to 2 MB." }
+        val path = rpc("chat_reserve", JSONObject().put("group_id", groupId).put("file_id", id)
+            .put("file_name", name).put("media_type", mime)) as? String
+            ?: throw ApiException("Evenly didn’t reserve this attachment.", 0)
+        if (!path.startsWith("$groupId/$id.")) throw ApiException("Invalid attachment path.", 0)
+        chatStorage(groupId, path, mime, bytes)
+    }
+
+    fun chatAttachmentDownload(groupId: String, path: String, mime: String): ByteArray {
+        require(mime in CHAT_FILE_TYPES) { "Unsupported attachment." }
+        return chatStorage(groupId, path, mime, null) ?: throw ApiException("Couldn’t open the attachment.", 0)
+    }
+
+    private fun chatStorage(groupId: String, path: String, mime: String, payload: ByteArray?): ByteArray? {
+        if (!path.startsWith("$groupId/") ||
+            !path.matches(Regex("[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}\\.(jpg|jpeg|png|webp|pdf|txt|csv)")))
+            throw ApiException("Invalid attachment path.", 0)
+        val bearer = ensureSession().access
+        val pathPrefix = if (payload == null) "authenticated/" else ""
+        val c = (URL("$origin/storage/v1/object/${pathPrefix}evenly-chat/$path").openConnection() as HttpsURLConnection).apply {
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 12_000
+            readTimeout = 17_000
+            requestMethod = if (payload != null) "POST" else "GET"
+            setRequestProperty("apikey", apiKey)
+            setRequestProperty("Authorization", "Bearer $bearer")
+            setRequestProperty("Cache-Control", "no-store")
+        }
+        return try {
+            if (payload != null) {
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", mime)
+                c.setRequestProperty("x-upsert", "false")
+                c.setFixedLengthStreamingMode(payload.size)
+                c.outputStream.use { it.write(payload) }
+            }
+            val http = c.responseCode
+            // A previous upload under this immutable ID may have succeeded before the socket broke.
+            if (payload != null && http == 409) return null
+            if (http !in 200..299) throw ApiException("This attachment is unavailable.", http)
+            if (payload != null) null else {
+                if (c.contentLengthLong > CHAT_FILE_LIMIT) throw ApiException("This attachment is too large.", http)
+                c.inputStream.use { stream ->
+                    val buffer = ByteArray(8192)
+                    val out = ByteArrayOutputStream()
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        if (out.size() + count > CHAT_FILE_LIMIT) throw ApiException("This attachment is too large.", http)
+                        out.write(buffer, 0, count)
+                    }
+                    out.toByteArray()
+                }
+            }
+        } catch (e: ApiException) {
+            throw e
+        } catch (_: IOException) {
+            throw ApiException("Couldn’t transfer the attachment. Check your connection and retry.", 0)
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    companion object {
+        const val CHAT_FILE_LIMIT = 2 * 1024 * 1024
+        val CHAT_FILE_TYPES = setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "text/csv")
+    }
+
     @Synchronized
     private fun ensureSession(rejected: String? = null): Session {
         val old = current ?: throw ApiException("Sign in to continue.", 401)
