@@ -13,7 +13,7 @@ class InviteQrTest {
         assertEquals(code, InviteQr.parse(InviteQr.link(code), linkOnly = true))
         assertEquals(code, InviteQr.parse("  ${code.uppercase()}  "))
         assertNull(InviteQr.parse(code, linkOnly = true))
-        assertEquals("https://evenly-expenses.onrender.com/?join=$code", InviteQr.link(code))
+        assertEquals("https://evenly-expenses.onrender.com/join/?join=$code", InviteQr.link(code))
     }
 
     @Test fun rejectsNonInviteQrFormats() {
@@ -30,6 +30,20 @@ class InviteQrTest {
             "https://evenly-expenses.onrender.com/?join=not-a-code"
         )
         invalid.forEach { assertNull(it, InviteQr.parse(it, linkOnly = true)) }
+    }
+
+    @Test fun appLinkClaimsOnlyTheDedicatedRouteAndKeepsOldQrCodesScannable() {
+        val base = "https://evenly-expenses.onrender.com"
+        assertEquals(code, InviteQr.parseAppLink("$base/join?join=$code"))
+        assertEquals(code, InviteQr.parseAppLink("$base/join/?join=$code"))
+        assertEquals(code, InviteQr.parse("$base/?join=$code", linkOnly = true))
+        val invalid = listOf(
+            "$base/?join=$code", "$base/auth/callback?join=$code", "$base/join/extra?join=$code",
+            "$base/join/?join=$code&invite=$code", "$base/join/?join=$code#preview",
+            "$base/%6aoin/?join=$code", "$base/join/?join=%30${code.drop(1)}", code,
+            "https://evenly-expenses.onrender.com.attacker.invalid/join/?join=$code"
+        )
+        invalid.forEach { assertNull(it, InviteQr.parseAppLink(it)) }
     }
 
     @Test fun encodedQrCanBeDecodedBackToExactlyTheSameLink() {

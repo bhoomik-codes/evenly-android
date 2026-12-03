@@ -30,21 +30,29 @@ object InviteQr {
     private val uuid = Regex("[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}")
     private val filePattern = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.png")
 
-    fun parse(raw: String, linkOnly: Boolean = false): String? {
+    fun parse(raw: String, linkOnly: Boolean = false): String? =
+        parsePayload(raw, linkOnly, legacy = true)
+
+    /** External app links may target only the dedicated, verified invitation route. */
+    fun parseAppLink(raw: String): String? = parsePayload(raw, linkOnly = true, legacy = false)
+
+    private fun parsePayload(raw: String, linkOnly: Boolean, legacy: Boolean): String? {
         if (raw.length > 320) return null
-        val value = raw.trim()
+        val value = if (legacy) raw.trim() else raw
         if (!linkOnly && uuid.matches(value)) return value.lowercase(Locale.ROOT)
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
         // Do not open arbitrary QR URLs. Reject extra parameters, encoded paths, credentials,
         // fragments, nonstandard ports and host suffixes instead of normalizing them.
         if (uri.scheme != "https" || uri.rawAuthority != host || uri.rawUserInfo != null ||
-            uri.port != -1 || uri.rawFragment != null || uri.rawPath !in listOf("", "/")) return null
+            uri.port != -1 || uri.rawFragment != null) return null
+        val path = uri.rawPath
+        if (path != "/join" && path != "/join/" && !(legacy && (path == "" || path == "/"))) return null
         val query = uri.rawQuery ?: return null
         if (!query.startsWith("join=")) return null
         return query.removePrefix("join=").takeIf(uuid::matches)?.lowercase(Locale.ROOT)
     }
 
-    fun link(code: String): String = "https://$host/?join=" +
+    fun link(code: String): String = "https://$host/join/?join=" +
         requireNotNull(code.takeIf(uuid::matches)?.lowercase(Locale.ROOT))
 
     internal fun encode(code: String, width: Int): com.google.zxing.common.BitMatrix =

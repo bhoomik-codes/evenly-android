@@ -74,7 +74,13 @@ jobs:
             cp app/build/outputs/apk/debug/app-debug.apk output/evenly-android.apk
             printf 'Preview key. An APK from a later run may require uninstalling this preview first.\n' > output/signing.txt
           fi
-          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify output/evenly-android.apk
+          signer="$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
+          "$signer" verify --print-certs output/evenly-android.apk | tee "$RUNNER_TEMP/evenly-signing-certs.txt"
+          certificate="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/evenly-signing-certs.txt")"
+          [[ "$certificate" =~ ^[0-9a-fA-F]{64}$ ]]
+          package="$("$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging output/evenly-android.apk | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          [[ "$package" = 'com.evenly.app.preview' || "$package" = 'com.evenly.app' ]]
+          printf 'application_id=%s\ncertificate_sha256=%s\n' "$package" "$certificate" | tee output/evenly-android-app-links.txt
           (cd output && sha256sum evenly-android.apk > evenly-android.apk.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -109,5 +115,5 @@ jobs:
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $tag already exists; keeping the published APK and signature."
           else
-            gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title "Evenly Android Preview ${GITHUB_RUN_NUMBER}" --notes-file release-notes.md output/evenly-android.apk output/evenly-android.apk.sha256
+            gh release create "$tag" --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title "Evenly Android Preview ${GITHUB_RUN_NUMBER}" --notes-file release-notes.md output/evenly-android.apk output/evenly-android.apk.sha256 output/evenly-android-app-links.txt
           fi

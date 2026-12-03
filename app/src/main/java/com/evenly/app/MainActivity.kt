@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private var activityItems: JSONArray? = null
     private var authEmail = ""
     private var pendingInvite: String? = null
+    private var reviewingAppLink: String? = null
     private var offlineWarningShown = false
     private var hasHomeSnapshot = false
     private var snapshotOwner: String? = null
@@ -90,7 +91,8 @@ class MainActivity : Activity() {
         super.onCreate(state)
         api = EvenlyApi(this)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        pendingInvite = parseInvite(intent?.dataString.orEmpty())
+        pendingInvite = if (state == null) appLinkCode(intent)
+                        else InviteQr.parse(state.getString("pendingInvite").orEmpty())
         if (api.hasSession()) {
             snapshotOwner=api.currentUserId()
             activeGroup=state?.getString("group")?.takeIf(uuid::matches)
@@ -98,19 +100,21 @@ class MainActivity : Activity() {
             archived=state?.getBoolean("archived")?:false
         }
         render()
-        if (api.hasSession() && pendingInvite != null) showJoin(pendingInvite.orEmpty())
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putString("pendingInvite",pendingInvite ?: reviewingAppLink)
         outState.putString("group",activeGroup);outState.putString("tab",groupTab);outState.putBoolean("archived",archived)
     }
 
     override fun onResume() {
         super.onResume()
         active = true
-        if (groupChat != null) groupChat?.resume()
-        else if (::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = hasHomeSnapshot)
+        if (!showPendingAppLink()) {
+            if (groupChat != null) groupChat?.resume()
+            else if (::api.isInitialized && api.hasSession() && !busy && currentDialog?.isShowing != true) refresh(quiet = hasHomeSnapshot)
+        }
         handler.removeCallbacks(pulse)
         handler.postDelayed(pulse, 18_000)
     }
@@ -140,16 +144,30 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun appLinkCode(inbound: Intent?): String? =
+        if (inbound?.action == Intent.ACTION_VIEW) InviteQr.parseAppLink(inbound.dataString.orEmpty()) else null
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        if (parseInvite(intent?.dataString.orEmpty()) != null && groupChat != null) {
+        val code = appLinkCode(intent) ?: return
+        pendingInvite = code
+        if (!api.hasSession()) render(keepScroll = true)
+        else showPendingAppLink()
+    }
+
+    private fun showPendingAppLink(): Boolean {
+        val invite = pendingInvite ?: return false
+        if (!active || busy || !api.hasSession() || isFinishing || isDestroyed ||
+            currentDialog?.isShowing == true) return false
+        if (groupChat != null) {
             groupChat?.destroy()
             groupChat = null
             render(keepScroll = true)
         }
-        pendingInvite = parseInvite(intent?.dataString.orEmpty())
-        if (api.hasSession() && pendingInvite != null) showJoin(pendingInvite.orEmpty())
+        pendingInvite = null
+        reviewingAppLink = invite
+        showJoin(invite, scanned = true)
+        return true
     }
 
     @Deprecated("Legacy Activity callback, still supported with the system compatibility bridge")
@@ -255,6 +273,7 @@ class MainActivity : Activity() {
                         }
                     }
                 )
+                showPendingAppLink()
             }
         }
     }
@@ -402,8 +421,7 @@ class MainActivity : Activity() {
         resetPrivateState()
         snapshotOwner = api.currentUserId()
         render()
-        val invite=pendingInvite
-        if(invite!=null)showJoin(invite) else refresh()
+        if(!showPendingAppLink()) refresh()
     }
     private fun resetPrivateState() {
         unreadByGroup = emptyMap()
@@ -631,7 +649,13 @@ class MainActivity : Activity() {
         place(form,error,8)
         val wrap=ScrollView(this).apply{addView(form)}
         val dialog=AlertDialog.Builder(this).setTitle(title).setView(wrap).setNegativeButton("Cancel",null).setPositiveButton(submitText,null).create()
-        dialog.setOnDismissListener { if(currentDialog===dialog)currentDialog=null }
+        dialog.setOnDismissListener {
+            if (currentDialog === dialog) {
+                currentDialog = null
+                reviewingAppLink = null
+                handler.post { showPendingAppLink() }
+            }
+        }
         currentDialog=dialog;dialog.show()
         val button=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         button.setTextColor(forest)
@@ -660,7 +684,7 @@ class MainActivity : Activity() {
 
     private fun showJoin(initial: String, scanned: Boolean = false) {
         lateinit var code: EditText
-        val caption = if (scanned) "This looks like an Evenly group invite. Review it below and confirm to join; scanning alone does not join the group."
+        val caption = if (scanned) "Review this Evenly invite. You will only join the group when you confirm."
                       else "Scan a group QR with your camera, or paste the link or code the owner shared with you."
         showForm(if (scanned) "Review group invite" else "Join a group", caption, "Join group", configure = { form ->
             if (!scanned) place(form, action("Scan invite QR", 1) {
@@ -676,7 +700,7 @@ class MainActivity : Activity() {
             val mine = displayName()
             submit.isEnabled = false; dialog.setCancelable(false)
             task(block = { api.join(invite, mine) }, done = { id ->
-                pendingInvite = null; dialog.dismiss(); archived = false; openGroup(id)
+                dialog.dismiss(); archived = false; openGroup(id)
             }, failed = { message -> submit.isEnabled = true; dialog.setCancelable(true); formError(error, message) })
         }
     }

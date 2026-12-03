@@ -29,3 +29,9 @@ Use JDK 17, Android SDK Platform 36, and Build Tools 35.0.0:
 ```
 
 GitHub Actions builds a signed preview on pushes to main, publishes the APK and SHA-256 checksum to Releases, and uses read-only permissions for pull-request builds. Enable signing continuity for maintained releases with repository Actions secrets `EVENLY_KEYSTORE_B64`, `EVENLY_KEYSTORE_PASSWORD`, `EVENLY_KEY_ALIAS`, and `EVENLY_KEY_PASSWORD`. Keep the original signing key safe and never put it in git.
+
+## Android App Links
+
+New QR invitations use the website's `/join/` route. Android verifies the installed package and its signing certificate against `https://evenly-expenses.onrender.com/.well-known/assetlinks.json`. The website serves the same invite if the app is not installed. Old root QR URLs still work in the app's own scanner and in the browser.
+
+The release publishes `evenly-android-app-links.txt` with the signed package ID and SHA-256 certificate. Keep the website association matched to the APK offered on the site and configure a private distribution signing key to keep this association across updates.
